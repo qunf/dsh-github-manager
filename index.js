@@ -28,7 +28,7 @@ import { promisify } from 'node:util'
 
 const run = promisify(execFile)
 
-export const name = 'dsh-github-ops'
+export const name = 'dsh-github-manager'
 export const inject = ['tools']
 
 /** credential store 里的地址：`<scope>/<id>`。运行时它就是个字符串（branded type 只在编译期存在）。 */
@@ -97,7 +97,8 @@ function notAuthenticated() {
 const NO_TOKEN_HINT = L(
   '解决办法：请使用者给一个有 `repo` 权限的 GitHub token',
   '（GitHub → Settings → Developer settings → Personal access tokens → Fine-grained 或 Classic，勾 repo），',
-  '然后调用 `github_auth`，action=login，token=<那串字符>。存好之后所有 github_* 工具都能用。',
+  '然后在 DSH 设置 → GitHub 授权 页面填写（推荐），或调用 `github_auth`，action=login，token=<那串字符>。',
+  '存好之后所有 github_* 工具都能用。',
 )
 
 function describeFailure(label, error) {
@@ -194,6 +195,207 @@ function createAuth(ctx) {
         return { cleared: false }
       }
     },
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 设置页用的鉴权 HTTP 接口
+ * ------------------------------------------------------------------ */
+
+const AUTH_ROUTE = '/dsh-github-manager/auth'
+const MAX_AUTH_BODY_BYTES = 8192
+const TOKEN_PATTERN = /^[A-Za-z0-9_]+$/
+
+function routeError(status, code, message, extra = {}) {
+  return new GhError(message, status, { code, ...extra })
+}
+
+function sendJson(res, status, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload)
+  res.writeHead(status, {
+    'cache-control': 'no-store',
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    ...extraHeaders,
+  })
+  res.end(body)
+}
+
+async function readJsonBody(req) {
+  const type = String(req.headers && req.headers['content-type'] || '').split(';')[0].trim().toLowerCase()
+  if (type !== 'application/json') throw routeError(415, 'unsupported-media-type', '请求必须使用 application/json。')
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.length
+    if (size > MAX_AUTH_BODY_BYTES) throw routeError(413, 'too-large', '请求体过大。')
+    chunks.push(buf)
+  }
+  let value
+  try {
+    value = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw routeError(400, 'invalid-json', '请求体不是有效的 JSON。')
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw routeError(400, 'invalid-json', '请求体必须是 JSON 对象。')
+  }
+  return value
+}
+
+async function probeToken(token) {
+  let response
+  try {
+    response = await fetch(`${apiBase()}/user`, {
+      headers: {
+        accept: 'application/vnd.github+json',
+        authorization: `Bearer ${token}`,
+        'user-agent': 'dsh-github-manager',
+      },
+      signal: AbortSignal.timeout(12000),
+    })
+  } catch (error) {
+    const timeout = error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+    throw routeError(
+      timeout ? 504 : 502,
+      timeout ? 'github-timeout' : 'github-unreachable',
+      timeout ? '连接 GitHub 超时。' : '无法连接 GitHub。',
+    )
+  }
+  let text = ''
+  try {
+    text = await response.text()
+  } catch {
+    /* 读不出正文就按状态码判断 */
+  }
+  let data = null
+  try {
+    data = text ? JSON.parse(text) : null
+  } catch {
+    data = null
+  }
+  if (!response.ok) {
+    const detail = data && typeof data.message === 'string' ? data.message : ''
+    if (response.status === 401) throw routeError(401, 'token-rejected', 'GitHub 认为这串授权码无效或已过期。', { detail })
+    if (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0') {
+      throw routeError(429, 'rate-limit', 'GitHub API 额度已用尽，请稍后再试。', { detail })
+    }
+    if (response.status === 403) throw routeError(403, 'token-forbidden', 'GitHub 拒绝校验这串授权码。', { detail })
+    throw routeError(502, 'github-verify-failed', `GitHub 校验失败（HTTP ${response.status}）。`, { detail })
+  }
+  return { user: data && typeof data === 'object' ? data : {}, headers: response.headers }
+}
+
+async function authStatus(auth, { probe = true } = {}) {
+  const found = await auth.resolve()
+  if (!found || !found.token) {
+    return { configured: false, valid: false, source: null, storage: 'none', canClear: false }
+  }
+  const storage =
+    found.source === 'credential-store' || found.persisted
+      ? 'credential-store'
+      : found.source === 'env'
+        ? 'environment'
+        : 'session-only'
+  const status = {
+    configured: true,
+    valid: false,
+    source: found.source,
+    storage,
+    canClear: found.source !== 'env',
+  }
+  if (!probe) return status
+  try {
+    const who = await probeToken(found.token)
+    const u = who.user
+    const remaining = who.headers.get('x-ratelimit-remaining')
+    const limit = who.headers.get('x-ratelimit-limit')
+    return {
+      ...status,
+      valid: true,
+      login: typeof u.login === 'string' ? u.login : '',
+      name: typeof u.name === 'string' ? u.name : '',
+      scopes: who.headers.get('x-oauth-scopes') || '',
+      rateLimit: remaining && limit ? { remaining, limit } : undefined,
+    }
+  } catch (error) {
+    return {
+      ...status,
+      valid: false,
+      error: {
+        code: (error && error.code) || 'github-verify-failed',
+        message: error && error.message ? error.message : String(error),
+        detail: (error && error.detail) || '',
+      },
+    }
+  }
+}
+
+function createAuthRoute(auth) {
+  return async (req, res) => {
+    try {
+      const method = String((req && req.method) || 'GET').toUpperCase()
+      if (method === 'GET') {
+        sendJson(res, 200, { ok: true, status: await authStatus(auth, { probe: true }) })
+        return
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req)
+        const token = typeof body.token === 'string' ? body.token.trim() : ''
+        if (!token) throw routeError(400, 'token-required', '请先填写 GitHub 授权码。')
+        if (token.length < 20 || token.length > 512 || !TOKEN_PATTERN.test(token)) {
+          throw routeError(400, 'token-format', '这串字符看起来不是 GitHub 授权码，请确认复制完整（不应包含空格或前缀）。')
+        }
+        const who = await probeToken(token)
+        const saved = await auth.save(token)
+        const u = who.user
+        const remaining = who.headers.get('x-ratelimit-remaining')
+        const limit = who.headers.get('x-ratelimit-limit')
+        const status = {
+          configured: true,
+          valid: true,
+          source: 'session',
+          storage: saved.stored ? 'credential-store' : 'session-only',
+          canClear: true,
+          login: typeof u.login === 'string' ? u.login : '',
+          name: typeof u.name === 'string' ? u.name : '',
+          scopes: who.headers.get('x-oauth-scopes') || '',
+          rateLimit: remaining && limit ? { remaining, limit } : undefined,
+        }
+        sendJson(res, 200, { ok: true, saved: Boolean(saved.stored), status })
+        return
+      }
+      if (method === 'DELETE') {
+        const before = await authStatus(auth, { probe: false })
+        const result = await auth.clear()
+        sendJson(res, 200, {
+          ok: true,
+          cleared: Boolean(result.cleared || (before.configured && before.source === 'session')),
+          status: await authStatus(auth, { probe: true }),
+        })
+        return
+      }
+      sendJson(
+        res,
+        405,
+        { ok: false, error: { code: 'method-not-allowed', message: '不支持的请求方法。' } },
+        { allow: 'GET, POST, DELETE' },
+      )
+    } catch (error) {
+      const status = Number.isInteger(error && error.status) && error.status >= 400 && error.status < 600 ? error.status : 500
+      const code = (error && error.code) || 'internal'
+      const message = (error && error.message) || '请求失败。'
+      if (status >= 500) console.warn(`[dsh-github-manager] auth route error (${code}): ${message}`)
+      if (!res.headersSent) {
+        sendJson(res, status, {
+          ok: false,
+          error: { code, message, ...(error && error.detail ? { detail: String(error.detail) } : {}) },
+        })
+      } else {
+        res.end()
+      }
+    }
   }
 }
 
@@ -415,6 +617,7 @@ function authTool(auth) {
     description: L(
       '连接/检查/断开 GitHub 账号。action=status（默认）报告当前用的是哪个账号、token 从哪来、还剩多少额度；',
       'action=login 把使用者给的 token 存进 DSH 的 credential store（这是唯一该存 token 的地方）；action=logout 删掉它。',
+      '使用者也可以在 DSH 设置 → GitHub 授权 页面自行填写 / 清除 token，页面与本工具共用同一份保存的凭据。',
       '所有 github_* 工具都依赖这一步；没连上时它们的报错会提示先跑 action=login。',
     ),
     parameters: {
@@ -1120,5 +1323,21 @@ export function apply(ctx) {
         }
       }
     }
+  })
+
+  ctx.inject(['webServer'], (webCtx) => {
+    webCtx.effect(() => {
+      try {
+        return webCtx.webServer.register({
+          kind: 'exact',
+          path: AUTH_ROUTE,
+          auth: 'required',
+          handler: createAuthRoute(auth),
+        })
+      } catch (error) {
+        console.warn(`[dsh-github-manager] auth route unavailable: ${error && error.message ? error.message : error}`)
+        return undefined
+      }
+    }, 'dsh-github-manager: auth route')
   })
 }

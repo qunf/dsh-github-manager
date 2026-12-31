@@ -1,13 +1,16 @@
 <p align="center">
-  <img src="icon.png" width="88" height="88" alt="dsh-github-ops">
+  <img src="icon.png" width="88" height="88" alt="dsh-github-manager">
 </p>
 
-<h1 align="center">dsh-github-ops</h1>
+<h1 align="center">dsh-github-manager</h1>
 
 <p align="center">
   让 DeepSeek Harness <b>真正动手</b>操作 GitHub：建仓库、写文件、<br>
   clone / commit / push 真实代码、开 PR、提 issue —— 不只是只读浏览。
 </p>
+
+> 本地增强版：基于 [slowhiring/dsh-github-ops](https://github.com/slowhiring/dsh-github-ops)，
+> 增加了 DSH 设置页里的 GitHub 授权填写与状态管理。
 
 <p align="center">
   <a href="https://github.com/slowhiring/dsh-github-ops/releases/latest"><img src="https://img.shields.io/github/v/release/slowhiring/dsh-github-ops?label=release" alt="release"></a>
@@ -27,18 +30,14 @@
 ## 装它
 
 ```bash
-dsh plugin add github:slowhiring/dsh-github-ops
+dsh plugin add /vol1/@appshare/Harness/workspace/dsh-github-manager
 ```
 
-想用预构建包（29 KB，不需要构建、没有依赖）也行：
-[Releases 里的 tgz](https://github.com/slowhiring/dsh-github-ops/releases/latest)。
+也可以在 Harness 的插件管理里直接从这个目录安装（本地 link 包）。
 
-装完**重启 DSH**，7 个工具立刻出现在工具列表里。然后连上你的账号 —— token 存进
-DSH credential store，不进配置文件：
-
-```text
-github_auth action=login token=ghp_xxxxxxxx
-```
+装完**重启 DSH**，7 个工具立刻出现在工具列表里。然后打开 **DSH 设置 → GitHub 授权**
+粘贴你的 token（见下文），或者在对话里用 `github_auth action=login token=ghp_xxxxxxxx`。
+两种方式都把 token 存进 DSH credential store，不进配置文件。
 
 ## 它和已有的 GitHub 插件差在哪
 
@@ -78,7 +77,17 @@ github_auth action=login token=ghp_xxxxxxxx
 ## 连上你的账号
 
 插件不会、也不能替你生成 token。去
-**GitHub → Settings → Developer settings → Personal access tokens** 建一个，然后：
+**GitHub → Settings → Developer settings → Personal access tokens** 建一个。
+
+推荐直接在 **DSH 设置 → GitHub 授权** 页面粘贴并保存（本插件提供设置分区）：
+
+- 页面会显示当前连接状态：账号、token 来源（凭据库 / 环境变量 / 仅本次运行）、API 额度、scopes。
+- 点「保存并连接」后先向 GitHub 校验，校验通过才写入 DSH 凭据库（`dsh-github/token`）；
+  校验失败不会被保存，之后 `github_*` 工具立刻可用。
+- 「断开连接」清除设置页保存的 token；环境变量 `GITHUB_TOKEN` / `GH_TOKEN` 不受影响。
+- 输入框是掩码，保存后清空，不会回显已经保存的 token。
+
+也可以在对话里让模型调用同一个入口：
 
 ```text
 github_auth action=login token=ghp_xxxxxxxx
@@ -106,7 +115,8 @@ git：git version 2.55.0.windows.5
 ## 七个工具
 
 ### `github_auth`
-`status` 看状态 · `login` 保存 token · `logout` 清掉已保存的 token。
+`status` 看状态 · `login` 保存 token · `logout` 清掉已保存的 token。与设置页的
+「GitHub 授权」分区共用同一份凭据。
 
 ### `github_repo`
 `list` · `view` · `create` · `delete`
@@ -158,9 +168,8 @@ git：git version 2.55.0.windows.5
 ## 开发
 
 ```bash
-git clone https://github.com/slowhiring/dsh-github-ops
-cd dsh-github-ops
-dsh plugin add "$PWD"     # 或 dsh plugin add github:slowhiring/dsh-github-ops
+cd /vol1/@appshare/Harness/workspace/dsh-github-manager
+# 修改 index.js / client.js 后，在 DSH 插件管理中重新启用本插件即可热重载
 ```
 
 `index.js` 是一个文件，语义按工具分段；改完重启 DSH 生效。
